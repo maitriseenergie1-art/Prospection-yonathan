@@ -3,6 +3,10 @@ import { createClient } from "@supabase/supabase-js";
 import { cookies } from "next/headers";
 
 const OWNER = "yonathan";
+const OWNER_EMAIL = "maitriseenergie1@gmail.com";
+export function allowedEmail(email?: string | null) {
+  return process.env.ALLOWED_EMAIL?.trim().toLowerCase() === OWNER_EMAIL && email?.trim().toLowerCase() === OWNER_EMAIL;
+}
 let pool: ReturnType<typeof postgres> | null = null;
 function client() {
   let url = process.env.DATABASE_URL;
@@ -60,7 +64,7 @@ export async function authUser() {
       user = renewed.data.user;
     }
   }
-  if (!user || !process.env.ALLOWED_EMAIL || user.email?.toLowerCase() !== process.env.ALLOWED_EMAIL.toLowerCase()) return null;
+  if (!user || !allowedEmail(user.email)) return null;
   return user;
 }
 async function signature(value: string) {
