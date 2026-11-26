@@ -51,10 +51,12 @@ export async function authUser() {
   const jar = await cookies();
   let access = jar.get("sb_access")?.value;
   const refresh = jar.get("sb_refresh")?.value;
-  if (!access) return null;
+  // Le cookie d'accès expire au bout d'une heure : le jeton de renouvellement suffit alors.
+  if (!access && !refresh) return null;
   const sb = supabase();
-  let { data: { user }, error } = await sb.auth.getUser(access);
-  if ((error || !user) && refresh) {
+  const checked = access ? await sb.auth.getUser(access) : null;
+  let user = checked?.error ? null : checked?.data.user ?? null;
+  if (!user && refresh) {
     const renewed = await sb.auth.refreshSession({ refresh_token: refresh });
     if (renewed.data.session) {
       access = renewed.data.session.access_token;
@@ -107,8 +109,13 @@ export async function requireOwner(request?: Request, useGate = true) {
   return OWNER;
 }
 export class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
+export function errorMessage(error: unknown) {
+  const message = error instanceof Error ? error.message : "Erreur serveur";
+  return /password authentication failed|PostgreSQL non configurée/i.test(message)
+    ? "Base de données inaccessible : le mot de passe de la base est absent ou incorrect." : message;
+}
 export function errorResponse(error: unknown) {
-  const e = error instanceof HttpError ? error : new HttpError(500, error instanceof Error ? error.message : "Erreur serveur");
+  const e = error instanceof HttpError ? error : new HttpError(500, errorMessage(error));
   return Response.json({ error: e.message }, { status: e.status, headers: { "Cache-Control": "no-store" } });
 }
 export function json(data: unknown, status = 200) { return Response.json(data, { status, headers: { "Cache-Control": "no-store" } }); }

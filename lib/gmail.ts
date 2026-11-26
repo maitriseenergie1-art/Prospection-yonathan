@@ -1,4 +1,5 @@
 import { db, HttpError, now, uid } from "@/lib/server";
+import { nextDelayMinutes } from "@/lib/delay";
 
 const accessTokens = new Map<string, { value: string; expiresAt: number }>();
 
@@ -70,12 +71,23 @@ export async function sendOne(owner: string, campaignId?: string) {
     ? await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=? AND email=?").bind(owner, campaign.gmail_email).first<{ email: string }>()
     : await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=? ORDER BY connected_at DESC LIMIT 1").bind(owner).first<{ email: string }>();
   if (!account) throw new HttpError(400, "Gmail non connecté");
-  const delay = campaign.min_minutes + Math.floor(Math.random() * (campaign.max_minutes - campaign.min_minutes + 1));
+  const delay = nextDelayMinutes(campaign.min_minutes, campaign.max_minutes, campaign.jitter_percent || 0);
   const next = new Date(Date.now() + delay * 60000).toISOString();
   const claim = await d.prepare("UPDATE campaigns SET next_send_at=? WHERE id=? AND next_send_at=? AND status='active'").bind(next, campaign.id, campaign.next_send_at).run();
   if (!claim.meta.changes) return { sent: false, reason: "Déjà pris en charge" };
   await d.prepare("UPDATE campaign_recipients SET status='sending' WHERE id=? AND status='pending'").bind(recipient.recipient_id).run();
-  const subject = personalized(campaign.subject, recipient), body = personalized(campaign.body, recipient);
+  // Test A/B : la variante la moins envoyée, au hasard en cas d'égalité, pour des parts égales.
+  const variants = campaign.variants ? JSON.parse(campaign.variants) as Array<{ subject: string; body: string }> : [];
+  let template: { subject: string; body: string } = campaign;
+  if (variants.length) {
+    const used = await d.prepare("SELECT variant, COUNT(*) AS n FROM campaign_recipients WHERE campaign_id=? AND variant IS NOT NULL GROUP BY variant").bind(campaign.id).all<{ variant: number; n: string }>();
+    const counts = variants.map((_, i) => Number(used.results.find(u => u.variant === i)?.n || 0)), lowest = Math.min(...counts);
+    const candidates = counts.flatMap((n, i) => n === lowest ? [i] : []);
+    const variant = candidates[Math.floor(Math.random() * candidates.length)];
+    template = variants[variant];
+    await d.prepare("UPDATE campaign_recipients SET variant=? WHERE id=?").bind(variant, recipient.recipient_id).run();
+  }
+  const subject = personalized(template.subject, recipient), body = personalized(template.body, recipient);
   const raw = `From: ${account.email}\r\nTo: ${recipient.email}\r\nSubject: =?UTF-8?B?${b64(new TextEncoder().encode(subject))}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64(new TextEncoder().encode(body))}`;
   try {
     const result = await gmail(owner, "messages/send", { method: "POST", body: JSON.stringify({ raw: base64url(raw) }) }, account.email);

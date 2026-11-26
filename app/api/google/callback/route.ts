@@ -1,5 +1,5 @@
 import { cookies } from "next/headers";
-import { db, now, requestOrigin, requireOwner } from "@/lib/server";
+import { db, errorMessage, now, requestOrigin, requireOwner } from "@/lib/server";
 import { clearCachedToken, encrypt } from "@/lib/gmail";
 
 export async function GET(request: Request) {
@@ -25,5 +25,5 @@ export async function GET(request: Request) {
       .bind(owner, accountEmail, refresh, now(), null).run();
     clearCachedToken(owner);
     return Response.redirect(`${origin}/?connected=1`, 302);
-  } catch (e) { return Response.redirect(`${origin}/?google_error=${encodeURIComponent(e instanceof Error ? e.message : "Erreur Google")}`, 302); }
+  } catch (e) { return Response.redirect(`${origin}/?google_error=${encodeURIComponent(errorMessage(e))}`, 302); }
 }

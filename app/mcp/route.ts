@@ -10,12 +10,21 @@ const specs = [
 ];
 function rpc(id: unknown, result: unknown) { return Response.json({ jsonrpc: "2.0", id, result }, { headers: { "Cache-Control": "no-store" } }); }
 function output(data: unknown) { return { content: [{ type: "text", text: JSON.stringify(data) }] }; }
+const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+// Pas de flux serveur : le transport HTTP impose alors de répondre 405.
+export function GET() { return new Response(null, { status: 405, headers: { Allow: "POST" } }); }
 export async function POST(request: Request) {
   let id: unknown = null;
   try {
     const owner = await requireOwner(request, false);
-    const p = await request.json() as { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown> } };
+    const p = await request.json() as { jsonrpc?: string; id?: unknown; method?: string; params?: { name?: string; arguments?: Record<string, unknown>; protocolVersion?: string } };
     id = p.id ?? null;
+    if (p.method?.startsWith("notifications/")) return new Response(null, { status: 202 });
+    if (p.method === "initialize") {
+      const requested = p.params?.protocolVersion || "";
+      return rpc(id, { protocolVersion: VERSIONS.includes(requested) ? requested : VERSIONS[0], capabilities: { tools: {} }, serverInfo: { name: "prospection", version: "1.0.0" } });
+    }
+    if (p.method === "ping") return rpc(id, {});
     if (p.method === "server/discover") return rpc(id, { supportedVersions: ["2026-07-28"], capabilities: { tools: {} } });
     if (p.method === "tools/list") return rpc(id, { tools: specs });
     if (p.method !== "tools/call") throw new HttpError(400, "Méthode inconnue");
@@ -69,6 +78,8 @@ export async function POST(request: Request) {
     }
     throw new HttpError(404, "Outil inconnu");
   } catch (e) {
+    // Un jeton refusé doit rester un 401 HTTP pour que le client le signale.
+    if (e instanceof HttpError && e.status === 401) return errorResponse(e);
     const response = errorResponse(e); const data = await response.json() as { error: string };
     return rpc(id, { content: [{ type: "text", text: data.error }], isError: true });
   }
