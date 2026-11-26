@@ -31,6 +31,12 @@ class Statement {
 export const db = () => ({ prepare: (text: string) => new Statement(text) });
 export const now = () => new Date().toISOString();
 export const uid = () => crypto.randomUUID();
+export function requestOrigin(request: Request) {
+  const internal = new URL(request.url);
+  const host = request.headers.get("host") || internal.host;
+  const protocol = request.headers.get("x-forwarded-proto")?.split(",")[0].trim() || internal.protocol.slice(0, -1);
+  return new URL(`${protocol}://${host}`).origin;
+}
 
 function supabase() {
   if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) throw new Error("Supabase Auth non configuré");
@@ -85,7 +91,7 @@ export async function requireOwner(request?: Request, useGate = true) {
   if (useGate && !await gateValid()) throw new HttpError(403, "Code d’entrée requis");
   if (request && request.method !== "GET") {
     const origin = request.headers.get("origin");
-    if (origin && origin !== new URL(request.url).origin) throw new HttpError(403, "Origine refusée");
+    if (origin && origin !== requestOrigin(request)) throw new HttpError(403, "Origine refusée");
   }
   return OWNER;
 }

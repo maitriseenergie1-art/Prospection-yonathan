@@ -1,9 +1,9 @@
 import { cookies } from "next/headers";
-import { authClient, errorResponse, HttpError, json } from "@/lib/server";
+import { authClient, errorResponse, HttpError, json, requestOrigin } from "@/lib/server";
 export async function POST(request: Request) {
   try {
     const origin = request.headers.get("origin");
-    if (origin && origin !== new URL(request.url).origin) throw new HttpError(403, "Origine refusée");
+    if (origin && origin !== requestOrigin(request)) throw new HttpError(403, "Origine refusée");
     const { accessToken, refreshToken } = await request.json() as { accessToken?: string; refreshToken?: string };
     if (!accessToken || !refreshToken) throw new HttpError(400, "Session invalide");
     const { data: { user }, error } = await authClient().auth.getUser(accessToken);
