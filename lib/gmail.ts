@@ -1,5 +1,7 @@
 import { db, HttpError, now, uid } from "@/lib/server";
 
+const accessTokens = new Map<string, { value: string; expiresAt: number }>();
+
 function keyMaterial() {
   if (!process.env.APP_SECRET) throw new Error("APP_SECRET non configuré");
   return new TextEncoder().encode(process.env.APP_SECRET);
@@ -20,14 +22,18 @@ async function decrypt(value: string) {
   return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(i) }, await aesKey(), unb64(d)));
 }
 export async function token(owner: string) {
+  const cached = accessTokens.get(owner);
+  if (cached && cached.expiresAt > Date.now() + 60_000) return cached.value;
   const row = await db().prepare("SELECT refresh_token FROM gmail_accounts WHERE owner_id=?").bind(owner).first<{ refresh_token: string }>();
   if (!row) throw new HttpError(400, "Gmail non connecté");
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) throw new Error("OAuth Google non configuré");
   const response = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: process.env.GOOGLE_CLIENT_ID, client_secret: process.env.GOOGLE_CLIENT_SECRET, refresh_token: await decrypt(row.refresh_token), grant_type: "refresh_token" }) });
-  const data = await response.json() as { access_token?: string; error?: string };
+  const data = await response.json() as { access_token?: string; expires_in?: number; error?: string };
   if (!response.ok || !data.access_token) throw new HttpError(401, `Connexion Gmail expirée : ${data.error || response.status}`);
+  accessTokens.set(owner, { value: data.access_token, expiresAt: Date.now() + (data.expires_in || 3600) * 1000 });
   return data.access_token;
 }
+export function clearCachedToken(owner: string) { accessTokens.delete(owner); }
 export async function gmail(owner: string, path: string, options: RequestInit = {}) {
   const access = await token(owner);
   const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/${path}`, { ...options, headers: { Authorization: `Bearer ${access}`, ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) } });
@@ -86,6 +92,8 @@ export async function syncInbox(owner: string) {
   const list = await gmail(owner, "messages?labelIds=INBOX&maxResults=50&q=newer_than%3A90d");
   let imported = 0;
   for (const item of (list.messages as Array<{ id: string }> || [])) {
+    const existing = await d.prepare("SELECT id FROM messages WHERE owner_id=? AND gmail_id=?").bind(owner, item.id).first();
+    if (existing) continue;
     const m = await gmail(owner, `messages/${encodeURIComponent(item.id)}?format=full`);
     const payload = m.payload as { headers?: Array<{ name: string; value: string }>; body?: { data?: string }; parts?: Array<{ mimeType?: string; body?: { data?: string } }> };
     const header = (name: string) => payload.headers?.find(h => h.name.toLowerCase() === name)?.value || "";

@@ -1,6 +1,6 @@
 import { cookies } from "next/headers";
 import { db, now, requireOwner } from "@/lib/server";
-import { encrypt } from "@/lib/gmail";
+import { clearCachedToken, encrypt } from "@/lib/gmail";
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -21,6 +21,7 @@ export async function GET(request: Request) {
     if (!refresh) throw new Error("Google n’a pas fourni de jeton de renouvellement");
     await db().prepare("INSERT INTO gmail_accounts (owner_id,email,refresh_token,connected_at,last_sync_at) VALUES (?,?,?,?,?) ON CONFLICT(owner_id) DO UPDATE SET email=excluded.email,refresh_token=excluded.refresh_token,connected_at=excluded.connected_at")
       .bind(owner, profile.emailAddress, refresh, now(), null).run();
+    clearCachedToken(owner);
     return Response.redirect(`${url.origin}/?connected=1`, 302);
   } catch (e) { return Response.redirect(`${url.origin}/?google_error=${encodeURIComponent(e instanceof Error ? e.message : "Erreur Google")}`, 302); }
 }
