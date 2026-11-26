@@ -73,17 +73,24 @@ async function signature(value: string) {
   const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)));
   return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
 }
+// Preuves signées : « pw » = mot de passe validé (10 min), « 2fa » = code email validé (30 jours).
+type Proof = "pw" | "2fa";
+export async function signedProof(purpose: Proof, seconds: number) {
+  const value = `${purpose}.${Date.now() + seconds * 1000}`;
+  return `${value}.${await signature(value)}`;
+}
+export async function proofValid(purpose: Proof, cookie?: string) {
+  const [kind, expiry, mac] = cookie?.split(".") || [];
+  if (kind !== purpose || !expiry || !mac || Number(expiry) < Date.now()) return false;
+  return mac === await signature(`${kind}.${expiry}`);
+}
+export async function passwordValid(password?: string) {
+  if (!process.env.ACCESS_CODE) throw new Error("ACCESS_CODE non configuré");
+  return await signature(`password:${password || ""}`) === await signature(`password:${process.env.ACCESS_CODE}`);
+}
 export async function gateValid() {
   if (!await authUser()) return false;
-  const value = (await cookies()).get("jordan_gate")?.value;
-  if (!value) return false;
-  const [id, expiry, mac] = value.split(".");
-  if (id !== OWNER || !expiry || !mac || Number(expiry) < Date.now()) return false;
-  return mac === await signature(`${id}.${expiry}`);
-}
-export async function gateCookie() {
-  const expiry = String(Date.now() + 30 * 86400 * 1000);
-  return `${OWNER}.${expiry}.${await signature(`${OWNER}.${expiry}`)}`;
+  return proofValid("2fa", (await cookies()).get("jordan_2fa")?.value);
 }
 export async function requireOwner(request?: Request, useGate = true) {
   if (!useGate && request) {
@@ -91,8 +98,8 @@ export async function requireOwner(request?: Request, useGate = true) {
     if (process.env.MCP_TOKEN && token === process.env.MCP_TOKEN) return OWNER;
     throw new HttpError(401, "Jeton MCP invalide");
   }
-  if (!await authUser()) throw new HttpError(401, "Connexion email requise");
-  if (useGate && !await gateValid()) throw new HttpError(403, "Code d’entrée requis");
+  if (!await authUser()) throw new HttpError(401, "Connexion requise");
+  if (!await gateValid()) throw new HttpError(403, "Double authentification requise");
   if (request && request.method !== "GET") {
     const origin = request.headers.get("origin");
     if (origin && origin !== requestOrigin(request)) throw new HttpError(403, "Origine refusée");

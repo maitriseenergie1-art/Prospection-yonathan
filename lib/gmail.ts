@@ -10,7 +10,7 @@ async function aesKey() {
   const digest = await crypto.subtle.digest("SHA-256", keyMaterial());
   return crypto.subtle.importKey("raw", digest, "AES-GCM", false, ["encrypt", "decrypt"]);
 }
-function b64(bytes: Uint8Array) { return btoa(String.fromCharCode(...bytes)); }
+export function b64(bytes: Uint8Array) { return btoa(String.fromCharCode(...bytes)); }
 function unb64(value: string) { return Uint8Array.from(atob(value), c => c.charCodeAt(0)); }
 export async function encrypt(value: string) {
   const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -44,7 +44,7 @@ export async function gmail(owner: string, path: string, options: RequestInit = 
   if (!response.ok) throw new HttpError(response.status, String((data.error as { message?: string })?.message || "Erreur Gmail"));
   return data;
 }
-function base64url(input: string) {
+export function base64url(input: string) {
   const bytes = new TextEncoder().encode(input); let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
