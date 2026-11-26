@@ -21,21 +21,24 @@ async function decrypt(value: string) {
   const [i, d] = value.split(".");
   return new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(i) }, await aesKey(), unb64(d)));
 }
-export async function token(owner: string) {
-  const cached = accessTokens.get(owner);
+export async function token(owner: string, email?: string) {
+  const cacheKey = `${owner}:${email?.toLowerCase() || ""}`;
+  const cached = accessTokens.get(cacheKey);
   if (cached && cached.expiresAt > Date.now() + 60_000) return cached.value;
-  const row = await db().prepare("SELECT refresh_token FROM gmail_accounts WHERE owner_id=?").bind(owner).first<{ refresh_token: string }>();
+  const row = email
+    ? await db().prepare("SELECT refresh_token FROM gmail_accounts WHERE owner_id=? AND email=?").bind(owner, email).first<{ refresh_token: string }>()
+    : await db().prepare("SELECT refresh_token FROM gmail_accounts WHERE owner_id=? ORDER BY connected_at DESC LIMIT 1").bind(owner).first<{ refresh_token: string }>();
   if (!row) throw new HttpError(400, "Gmail non connecté");
   if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) throw new Error("OAuth Google non configuré");
   const response = await fetch("https://oauth2.googleapis.com/token", { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ client_id: process.env.GOOGLE_CLIENT_ID, client_secret: process.env.GOOGLE_CLIENT_SECRET, refresh_token: await decrypt(row.refresh_token), grant_type: "refresh_token" }) });
   const data = await response.json() as { access_token?: string; expires_in?: number; error?: string };
   if (!response.ok || !data.access_token) throw new HttpError(401, `Connexion Gmail expirée : ${data.error || response.status}`);
-  accessTokens.set(owner, { value: data.access_token, expiresAt: Date.now() + (data.expires_in || 3600) * 1000 });
+  accessTokens.set(cacheKey, { value: data.access_token, expiresAt: Date.now() + (data.expires_in || 3600) * 1000 });
   return data.access_token;
 }
-export function clearCachedToken(owner: string) { accessTokens.delete(owner); }
-export async function gmail(owner: string, path: string, options: RequestInit = {}) {
-  const access = await token(owner);
+export function clearCachedToken(owner: string) { for (const key of accessTokens.keys()) if (key.startsWith(`${owner}:`)) accessTokens.delete(key); }
+export async function gmail(owner: string, path: string, options: RequestInit = {}, email?: string) {
+  const access = await token(owner, email);
   const response = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/${path}`, { ...options, headers: { Authorization: `Bearer ${access}`, ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) } });
   const data = await response.json() as Record<string, unknown>;
   if (!response.ok) throw new HttpError(response.status, String((data.error as { message?: string })?.message || "Erreur Gmail"));
@@ -63,20 +66,22 @@ export async function sendOne(owner: string, campaignId?: string) {
   if (sentRows.results.filter(r => localDate(new Date(r.sent_at)) === date).length >= campaign.daily_cap) return { sent: false, reason: "Plafond quotidien atteint" };
   const recipient = await d.prepare("SELECT r.id AS recipient_id, c.* FROM campaign_recipients r JOIN contacts c ON c.id=r.contact_id WHERE r.campaign_id=? AND r.status='pending' AND c.status NOT IN ('opted_out','negative') ORDER BY r.rowid LIMIT 1").bind(campaign.id).first<any>();
   if (!recipient) { await d.prepare("UPDATE campaigns SET status='completed' WHERE id=?").bind(campaign.id).run(); return { sent: false, reason: "Campagne terminée" }; }
+  const account = campaign.gmail_email
+    ? await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=? AND email=?").bind(owner, campaign.gmail_email).first<{ email: string }>()
+    : await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=? ORDER BY connected_at DESC LIMIT 1").bind(owner).first<{ email: string }>();
+  if (!account) throw new HttpError(400, "Gmail non connecté");
   const delay = campaign.min_minutes + Math.floor(Math.random() * (campaign.max_minutes - campaign.min_minutes + 1));
   const next = new Date(Date.now() + delay * 60000).toISOString();
   const claim = await d.prepare("UPDATE campaigns SET next_send_at=? WHERE id=? AND next_send_at=? AND status='active'").bind(next, campaign.id, campaign.next_send_at).run();
   if (!claim.meta.changes) return { sent: false, reason: "Déjà pris en charge" };
   await d.prepare("UPDATE campaign_recipients SET status='sending' WHERE id=? AND status='pending'").bind(recipient.recipient_id).run();
   const subject = personalized(campaign.subject, recipient), body = personalized(campaign.body, recipient);
-  const account = await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=?").bind(owner).first<{ email: string }>();
-  if (!account) throw new HttpError(400, "Gmail non connecté");
   const raw = `From: ${account.email}\r\nTo: ${recipient.email}\r\nSubject: =?UTF-8?B?${b64(new TextEncoder().encode(subject))}?=\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64(new TextEncoder().encode(body))}`;
   try {
-    const result = await gmail(owner, "messages/send", { method: "POST", body: JSON.stringify({ raw: base64url(raw) }) });
+    const result = await gmail(owner, "messages/send", { method: "POST", body: JSON.stringify({ raw: base64url(raw) }) }, account.email);
     await d.prepare("UPDATE campaign_recipients SET status='sent',sent_at=? WHERE id=?").bind(current, recipient.recipient_id).run();
-    await d.prepare("INSERT INTO messages (id,owner_id,contact_id,campaign_id,gmail_id,thread_id,direction,subject,body,status,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-      .bind(uid(), owner, recipient.id, campaign.id, String(result.id), String(result.threadId || ""), "outbound", subject, body, "sent", current).run();
+    await d.prepare("INSERT INTO messages (id,owner_id,contact_id,campaign_id,gmail_id,thread_id,direction,subject,body,status,sent_at,gmail_email) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+      .bind(uid(), owner, recipient.id, campaign.id, String(result.id), String(result.threadId || ""), "outbound", subject, body, "sent", current, account.email).run();
     return { sent: true, to: recipient.email, campaign: campaign.name };
   } catch (error) {
     await d.prepare("UPDATE campaign_recipients SET status='failed',error=? WHERE id=?").bind(error instanceof Error ? error.message.slice(0, 500) : "Erreur", recipient.recipient_id).run();
@@ -87,27 +92,29 @@ export async function sendOne(owner: string, campaignId?: string) {
 
 export async function syncInbox(owner: string) {
   const d = db();
-  const account = await d.prepare("SELECT owner_id FROM gmail_accounts WHERE owner_id=?").bind(owner).first();
-  if (!account) return { imported: 0, reason: "Gmail non connecté" };
-  const list = await gmail(owner, "messages?labelIds=INBOX&maxResults=50&q=newer_than%3A90d");
+  const accounts = await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=?").bind(owner).all<{ email: string }>();
+  if (!accounts.results.length) return { imported: 0, reason: "Gmail non connecté" };
   let imported = 0;
-  for (const item of (list.messages as Array<{ id: string }> || [])) {
-    const existing = await d.prepare("SELECT id FROM messages WHERE owner_id=? AND gmail_id=?").bind(owner, item.id).first();
-    if (existing) continue;
-    const m = await gmail(owner, `messages/${encodeURIComponent(item.id)}?format=full`);
-    const payload = m.payload as { headers?: Array<{ name: string; value: string }>; body?: { data?: string }; parts?: Array<{ mimeType?: string; body?: { data?: string } }> };
-    const header = (name: string) => payload.headers?.find(h => h.name.toLowerCase() === name)?.value || "";
-    const from = header("from").match(/<([^>]+)>/)?.[1] || header("from");
-    const email = from.trim().toLowerCase();
-    const contact = await d.prepare("SELECT id FROM contacts WHERE owner_id=? AND email=?").bind(owner, email).first<{ id: string }>();
-    if (!contact) continue;
-    const encoded = payload.body?.data || payload.parts?.find(p => p.mimeType === "text/plain")?.body?.data;
-    let body = String(m.snippet || "");
-    if (encoded) { try { body = new TextDecoder().decode(Uint8Array.from(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0))); } catch {} }
-    const result = await d.prepare("INSERT OR IGNORE INTO messages (id,owner_id,contact_id,campaign_id,gmail_id,thread_id,direction,subject,body,status,sent_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
-      .bind(uid(), owner, contact.id, null, item.id, String(m.threadId || ""), "inbound", header("subject"), body.slice(0, 10000), "received", new Date(Number(m.internalDate || Date.now())).toISOString()).run();
-    if (result.meta.changes) imported++;
+  for (const account of accounts.results) {
+    const list = await gmail(owner, "messages?labelIds=INBOX&maxResults=50&q=newer_than%3A90d", {}, account.email);
+    for (const item of (list.messages as Array<{ id: string }> || [])) {
+      const existing = await d.prepare("SELECT id FROM messages WHERE owner_id=? AND gmail_email=? AND gmail_id=?").bind(owner, account.email, item.id).first();
+      if (existing) continue;
+      const m = await gmail(owner, `messages/${encodeURIComponent(item.id)}?format=full`, {}, account.email);
+      const payload = m.payload as { headers?: Array<{ name: string; value: string }>; body?: { data?: string }; parts?: Array<{ mimeType?: string; body?: { data?: string } }> };
+      const header = (name: string) => payload.headers?.find(h => h.name.toLowerCase() === name)?.value || "";
+      const from = header("from").match(/<([^>]+)>/)?.[1] || header("from");
+      const email = from.trim().toLowerCase();
+      const contact = await d.prepare("SELECT id FROM contacts WHERE owner_id=? AND email=?").bind(owner, email).first<{ id: string }>();
+      if (!contact) continue;
+      const encoded = payload.body?.data || payload.parts?.find(p => p.mimeType === "text/plain")?.body?.data;
+      let body = String(m.snippet || "");
+      if (encoded) { try { body = new TextDecoder().decode(Uint8Array.from(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0))); } catch {} }
+      const result = await d.prepare("INSERT OR IGNORE INTO messages (id,owner_id,contact_id,campaign_id,gmail_id,thread_id,direction,subject,body,status,sent_at,gmail_email) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
+        .bind(uid(), owner, contact.id, null, item.id, String(m.threadId || ""), "inbound", header("subject"), body.slice(0, 10000), "received", new Date(Number(m.internalDate || Date.now())).toISOString(), account.email).run();
+      if (result.meta.changes) imported++;
+    }
+    await d.prepare("UPDATE gmail_accounts SET last_sync_at=? WHERE owner_id=? AND email=?").bind(now(), owner, account.email).run();
   }
-  await d.prepare("UPDATE gmail_accounts SET last_sync_at=? WHERE owner_id=?").bind(now(), owner).run();
   return { imported };
 }

@@ -3,7 +3,7 @@ import { db, errorResponse, HttpError, json, now, requireOwner, uid } from "@/li
 export async function POST(request: Request) {
   try {
     const owner = await requireOwner(request);
-    const p = await request.json() as { name?: string; subject?: string; body?: string; contactIds?: string[]; dailyCap?: number; minMinutes?: number; maxMinutes?: number; startHour?: number; endHour?: number; timezone?: string };
+    const p = await request.json() as { name?: string; subject?: string; body?: string; contactIds?: string[]; gmailEmail?: string; dailyCap?: number; minMinutes?: number; maxMinutes?: number; startHour?: number; endHour?: number; timezone?: string };
     const name = String(p.name || "").trim().slice(0, 120), subject = String(p.subject || "").replace(/[\r\n]+/g, " ").trim().slice(0, 200), body = String(p.body || "").trim().slice(0, 10000);
     if (!name || !subject || !body) throw new HttpError(400, "Nom, objet et message requis");
     const ids = [...new Set(Array.isArray(p.contactIds) ? p.contactIds : [])].slice(0, 2000);
@@ -16,8 +16,13 @@ export async function POST(request: Request) {
     const timezone = String(p.timezone || "Asia/Jerusalem");
     try { new Intl.DateTimeFormat("en", { timeZone: timezone }); } catch { throw new HttpError(400, "Fuseau horaire invalide"); }
     const d = db(), id = uid();
-    await d.prepare("INSERT INTO campaigns (id,owner_id,name,subject,body,status,daily_cap,min_minutes,max_minutes,start_hour,end_hour,timezone,next_send_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-      .bind(id, owner, name, subject, body, "draft", dailyCap, minMinutes, maxMinutes, startHour, endHour, timezone, null, now()).run();
+    const requestedEmail = String(p.gmailEmail || "").trim().toLowerCase();
+    const account = requestedEmail
+      ? await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=? AND lower(email)=?").bind(owner, requestedEmail).first<{ email: string }>()
+      : await d.prepare("SELECT email FROM gmail_accounts WHERE owner_id=? ORDER BY connected_at DESC LIMIT 1").bind(owner).first<{ email: string }>();
+    if (requestedEmail && !account) throw new HttpError(400, "Compte Gmail expéditeur non connecté");
+    await d.prepare("INSERT INTO campaigns (id,owner_id,name,subject,body,status,daily_cap,min_minutes,max_minutes,start_hour,end_hour,timezone,next_send_at,created_at,gmail_email) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+      .bind(id, owner, name, subject, body, "draft", dailyCap, minMinutes, maxMinutes, startHour, endHour, timezone, null, now(), account?.email || null).run();
     let selected = 0;
     for (const contactId of ids) {
       const c = await d.prepare("SELECT id FROM contacts WHERE id=? AND owner_id=? AND status<>'opted_out'").bind(contactId, owner).first();
@@ -34,8 +39,13 @@ export async function PATCH(request: Request) {
     const { id, status } = await request.json() as { id?: string; status?: string };
     if (!id || !["active", "paused"].includes(status || "")) throw new HttpError(400, "Action invalide");
     if (status === "active") {
-      const account = await db().prepare("SELECT owner_id FROM gmail_accounts WHERE owner_id=?").bind(owner).first();
+      const campaign = await db().prepare("SELECT gmail_email FROM campaigns WHERE id=? AND owner_id=?").bind(id, owner).first<{ gmail_email: string | null }>();
+      if (!campaign) throw new HttpError(404, "Campagne introuvable");
+      const account = campaign.gmail_email
+        ? await db().prepare("SELECT email FROM gmail_accounts WHERE owner_id=? AND email=?").bind(owner, campaign.gmail_email).first()
+        : await db().prepare("SELECT email FROM gmail_accounts WHERE owner_id=? ORDER BY connected_at DESC LIMIT 1").bind(owner).first<{ email: string }>();
       if (!account) throw new HttpError(400, "Connectez Gmail avant d’activer la campagne");
+      if (!campaign.gmail_email) await db().prepare("UPDATE campaigns SET gmail_email=? WHERE id=? AND owner_id=?").bind(account.email, id, owner).run();
     }
     await db().prepare("UPDATE campaigns SET status=?, next_send_at=CASE WHEN ?='active' THEN COALESCE(next_send_at,?) ELSE next_send_at END WHERE id=? AND owner_id=?")
       .bind(status, status, now(), id, owner).run();
