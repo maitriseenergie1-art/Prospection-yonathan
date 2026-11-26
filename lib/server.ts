@@ -1,0 +1,97 @@
+import postgres from "postgres";
+import { createClient } from "@supabase/supabase-js";
+import { cookies } from "next/headers";
+
+const OWNER = "yonathan";
+let pool: ReturnType<typeof postgres> | null = null;
+function client() {
+  let url = process.env.DATABASE_URL;
+  if (!url && process.env.DATABASE_PASSWORD && process.env.SUPABASE_URL) {
+    const ref = new URL(process.env.SUPABASE_URL).hostname.split(".")[0];
+    url = `postgresql://postgres.${ref}:${encodeURIComponent(process.env.DATABASE_PASSWORD)}@aws-1-eu-west-1.pooler.supabase.com:6543/postgres`;
+  }
+  if (!url) throw new Error("Connexion PostgreSQL non configurée");
+  return pool ??= postgres(url, { max: 1, prepare: false, ssl: "require" });
+}
+function query(input: string) {
+  let n = 0;
+  let sql = input.replace(/\?/g, () => `$${++n}`).replace(/ORDER BY r\.rowid/g, "ORDER BY r.id");
+  if (/^INSERT OR IGNORE INTO/i.test(sql)) sql = sql.replace(/^INSERT OR IGNORE INTO/i, "INSERT INTO") + " ON CONFLICT DO NOTHING";
+  return sql;
+}
+class Statement {
+  private args: unknown[] = [];
+  constructor(private text: string) {}
+  bind(...args: unknown[]) { this.args = args; return this; }
+  private execute() { return client().unsafe(query(this.text), this.args as string[]); }
+  async all<T = Record<string, unknown>>() { return { results: await this.execute() as unknown as T[] }; }
+  async first<T = Record<string, unknown>>() { return (await this.execute())[0] as T | null ?? null; }
+  async run() { const rows = await this.execute(); return { meta: { changes: rows.count ?? 0 } }; }
+}
+export const db = () => ({ prepare: (text: string) => new Statement(text) });
+export const now = () => new Date().toISOString();
+export const uid = () => crypto.randomUUID();
+
+function supabase() {
+  if (!process.env.SUPABASE_URL || !process.env.SUPABASE_ANON_KEY) throw new Error("Supabase Auth non configuré");
+  return createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false } });
+}
+export const authClient = supabase;
+export async function authUser() {
+  const jar = await cookies();
+  let access = jar.get("sb_access")?.value;
+  const refresh = jar.get("sb_refresh")?.value;
+  if (!access) return null;
+  const sb = supabase();
+  let { data: { user }, error } = await sb.auth.getUser(access);
+  if ((error || !user) && refresh) {
+    const renewed = await sb.auth.refreshSession({ refresh_token: refresh });
+    if (renewed.data.session) {
+      access = renewed.data.session.access_token;
+      const secure = process.env.NODE_ENV === "production";
+      jar.set("sb_access", access, { httpOnly: true, secure, sameSite: "lax", path: "/", maxAge: 3600 });
+      jar.set("sb_refresh", renewed.data.session.refresh_token, { httpOnly: true, secure, sameSite: "lax", path: "/", maxAge: 30 * 86400 });
+      user = renewed.data.user;
+    }
+  }
+  if (!user || !process.env.ALLOWED_EMAIL || user.email?.toLowerCase() !== process.env.ALLOWED_EMAIL.toLowerCase()) return null;
+  return user;
+}
+async function signature(value: string) {
+  if (!process.env.APP_SECRET) throw new Error("APP_SECRET non configuré");
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(process.env.APP_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(value)));
+  return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
+}
+export async function gateValid() {
+  if (!await authUser()) return false;
+  const value = (await cookies()).get("jordan_gate")?.value;
+  if (!value) return false;
+  const [id, expiry, mac] = value.split(".");
+  if (id !== OWNER || !expiry || !mac || Number(expiry) < Date.now()) return false;
+  return mac === await signature(`${id}.${expiry}`);
+}
+export async function gateCookie() {
+  const expiry = String(Date.now() + 30 * 86400 * 1000);
+  return `${OWNER}.${expiry}.${await signature(`${OWNER}.${expiry}`)}`;
+}
+export async function requireOwner(request?: Request, useGate = true) {
+  if (!useGate && request) {
+    const token = request.headers.get("authorization")?.replace(/^Bearer /i, "");
+    if (process.env.MCP_TOKEN && token === process.env.MCP_TOKEN) return OWNER;
+    throw new HttpError(401, "Jeton MCP invalide");
+  }
+  if (!await authUser()) throw new HttpError(401, "Connexion email requise");
+  if (useGate && !await gateValid()) throw new HttpError(403, "Code d’entrée requis");
+  if (request && request.method !== "GET") {
+    const origin = request.headers.get("origin");
+    if (origin && origin !== new URL(request.url).origin) throw new HttpError(403, "Origine refusée");
+  }
+  return OWNER;
+}
+export class HttpError extends Error { constructor(public status: number, message: string) { super(message); } }
+export function errorResponse(error: unknown) {
+  const e = error instanceof HttpError ? error : new HttpError(500, error instanceof Error ? error.message : "Erreur serveur");
+  return Response.json({ error: e.message }, { status: e.status, headers: { "Cache-Control": "no-store" } });
+}
+export function json(data: unknown, status = 200) { return Response.json(data, { status, headers: { "Cache-Control": "no-store" } }); }
