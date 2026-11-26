@@ -3,6 +3,8 @@
 
 [build.environment]
   NODE_VERSION = "22"
+  # These values also occur intentionally in public project text; keep scanning all other secrets.
+  SECRETS_SCAN_OMIT_KEYS = "ACCESS_CODE,ALLOWED_EMAIL"
 
 [functions]
   node_bundler = "esbuild"
